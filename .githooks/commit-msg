@@ -1,0 +1,60 @@
+#!/bin/bash
+# Loom commit-msg gate: a hold must be a trailer git can read (W-108).
+#
+# A commit is held off prod with a `Hold-for:` trailer and released with a later
+# `Releases-hold:` trailer (docs/conventions/deploy-scripts.md, "Holds"). The prod
+# gates read them with `%(trailers:...)`, so a line git does not parse as a
+# trailer is not a hold at all: it reads as nothing, and the commit ships. W-98's
+# hold sat in a paragraph of its own above Co-Authored-By (de5cf938) and parsed
+# as nothing (loom-1, 2026-11-18).
+#
+# This refuses a message whose `Hold-for:` or `Releases-hold:` lines (at the start
+# of a line) outnumber the ones git reads as trailers, and says how to fix it. An
+# indented line, such as an example quoted in a message, is not counted.
+# loom-deploy-holds makes the same check at deploy time, for commits that skipped
+# this hook.
+#
+# Lives in .githooks/ beside the pre-commit secret gate; armed by the same
+# `git config core.hooksPath .githooks`. Bypass (rare): git commit --no-verify.
+
+msg="${1:-}"
+[ -f "$msg" ] || exit 0
+
+# The message as git will store it: no verbose-diff tail, no comment lines.
+cc="$(git config core.commentChar 2>/dev/null || true)"
+case "$cc" in ''|auto) cc='#' ;; esac
+clean="$(sed -e "/^${cc} -\{8,\} >8 -\{8,\}\$/,\$d" "$msg" | grep -v "^${cc}" || true)"
+
+# Stale-tree gate (W-258): refuse a commit that puts files back to a state main has
+# already moved past -- the `git reset --soft origin/main` after a fetch, then commit
+# the whole index, that reverted 15 docs and deleted 3 records in 45f02814. Loom's
+# repo only (it carries the guard). Skipped for a merge commit, whose staged diff is
+# the other side's work. Override by naming each path in a `Stale-guard-allow:` trailer.
+top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+gdir="$(git rev-parse --git-dir 2>/dev/null || true)"
+if [ -n "$top" ] && [ -f "$top/launchers/loom-stale-guard.mjs" ] && command -v node >/dev/null 2>&1 \
+   && [ ! -f "$gdir/MERGE_HEAD" ]; then
+  if ! node "$top/launchers/loom-stale-guard.mjs" staged -C "$top" --msg-file "$msg" >&2; then
+    echo "[commit-msg] BLOCKED by the stale-tree guard (see above). Bypass, only if you're sure: git commit --no-verify" >&2
+    exit 1
+  fi
+fi
+
+key='^(hold-for|releases-hold)[[:space:]]*:'
+written="$(printf '%s\n' "$clean" | grep -ciE "$key" || true)"
+[ "${written:-0}" -gt 0 ] || exit 0
+parsed="$(printf '%s\n' "$clean" | git interpret-trailers --parse 2>/dev/null | grep -ciE "$key" || true)"
+
+if [ "${parsed:-0}" -lt "$written" ]; then
+  {
+    echo "[commit-msg] BLOCKED: a Hold-for or Releases-hold line here is not a trailer, so git (and the prod gate) won't read it:"
+    printf '%s\n' "$clean" | grep -iE "$key" | sed 's/^/    /'
+    echo "  Fix: move it into the message's LAST paragraph, the trailer block, with no blank line"
+    echo "  between it and Co-Authored-By (or the other trailers). For example:"
+    echo "    Hold-for: loom-1 review"
+    echo "    Co-Authored-By: ..."
+    echo "  Check after committing: git log -1 --format='%(trailers:key=Hold-for)'"
+  } >&2
+  exit 1
+fi
+exit 0
